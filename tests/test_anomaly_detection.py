@@ -297,3 +297,587 @@ def test_anomaly_detection_filtering_by_month(mock_df: pd.DataFrame):
     sep_anomalies = sep_res["anomalies"]
     assert any("SriLankan Airlines" in a["description"] for a in sep_anomalies)
     assert not any("Ministry of Crab" in a["description"] for a in sep_anomalies)
+
+
+# ==============================================================================
+# Phase 1 Step 4: Anomaly Detection Fixes & Edge Cases Tests
+# ==============================================================================
+
+def test_short_history_normal_rent_not_flagged():
+    """Short history with 1-3 normal Rent bills must not flag Rent as an anomaly."""
+    food_rows = [
+        {
+            "transaction_id": f"F-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": f"Lunch {i}",
+            "amount": 500.0 + (i * 20),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(10)
+    ]
+    rent_rows = [
+        {
+            "transaction_id": "R-1",
+            "transaction_date": "2026-05-01",
+            "description": "Apartment Rent",
+            "amount": 65000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Rent",
+        },
+        {
+            "transaction_id": "R-2",
+            "transaction_date": "2026-06-01",
+            "description": "Apartment Rent",
+            "amount": 65000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Rent",
+        },
+    ]
+    res = detect_anomalies(pd.DataFrame(food_rows + rent_rows))
+    rent_anomalies = [a for a in res["anomalies"] if a["category"] == "Rent"]
+    assert rent_anomalies == []
+    assert "Rent" in res["insufficient_history_categories"]
+
+
+def test_short_history_normal_utilities_not_flagged():
+    """Short history with normal monthly Utilities bills must not trigger false positives."""
+    food_rows = [
+        {
+            "transaction_id": f"F-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": f"Coffee {i}",
+            "amount": 450.0 + (i * 10),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(10)
+    ]
+    util_rows = [
+        {
+            "transaction_id": "U-1",
+            "transaction_date": "2026-05-15",
+            "description": "CEB Electricity Bill",
+            "amount": 9200.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Utilities",
+        },
+        {
+            "transaction_id": "U-2",
+            "transaction_date": "2026-06-15",
+            "description": "NWSDB Water Bill",
+            "amount": 8800.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Utilities",
+        },
+    ]
+    res = detect_anomalies(pd.DataFrame(food_rows + util_rows))
+    util_anomalies = [a for a in res["anomalies"] if a["category"] == "Utilities"]
+    assert util_anomalies == []
+    assert "Utilities" in res["insufficient_history_categories"]
+
+
+def test_genuine_unusually_large_expense_detected():
+    """Genuine unusually large discretionary/variable spending is still detected cleanly."""
+    rows = [
+        {
+            "transaction_id": f"S-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": f"Store {i}",
+            "amount": 3000.0 + (i * 100),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+        for i in range(6)
+    ]
+    rows.append(
+        {
+            "transaction_id": "S-HUGE",
+            "transaction_date": "2026-05-20",
+            "description": "Luxury Electronics",
+            "amount": 250000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    huge = [a for a in res["anomalies"] if a["transaction_id"] == "S-HUGE"]
+    assert len(huge) == 1
+    assert "statistical_outlier" in huge[0]["rules_triggered"]
+    assert "new_merchant_large_spend" in huge[0]["rules_triggered"]
+
+
+def test_outlier_detection_without_self_masking():
+    """Small category (n=5) detects outlier via leave-one-out z-score without self-masking."""
+    # With inclusive stats at n=5, max possible z-score is sqrt(4)=2.0 (< 3.0).
+    # Leave-one-out removes the outlier from its own baseline so z_score > 3.0 fires.
+    rows = [
+        {
+            "transaction_id": f"G-{i}",
+            "transaction_date": f"2026-05-0{i+1}",
+            "description": "Regular Cafe",
+            "amount": 1000.0 + (i * 10),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Dining",
+        }
+        for i in range(4)
+    ]
+    rows.append(
+        {
+            "transaction_id": "G-OUT",
+            "transaction_date": "2026-05-10",
+            "description": "Regular Cafe",
+            "amount": 50000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Dining",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    out = [a for a in res["anomalies"] if a["transaction_id"] == "G-OUT"]
+    assert len(out) == 1
+    assert out[0]["metrics"]["threshold_used"] == "category_z_score"
+    assert out[0]["metrics"]["z_score"] > 3.0
+
+
+def test_duplicate_descriptions_different_whitespace():
+    """Duplicate detection collapses repeated internal whitespace."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "W1",
+                "transaction_date": "2026-05-01",
+                "description": "Ministry   of   Crab",
+                "amount": 14500.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "W2",
+                "transaction_date": "2026-05-02",
+                "description": "Ministry of Crab",
+                "amount": 14500.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+    res = detect_anomalies(df)
+    dup_ids = {
+        a["transaction_id"]
+        for a in res["anomalies"]
+        if "duplicate_charge" in a["rules_triggered"]
+    }
+    assert dup_ids == {"W1", "W2"}
+
+
+def test_duplicate_descriptions_different_capitalization():
+    """Duplicate detection matches equivalent descriptions regardless of letter case."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "C1",
+                "transaction_date": "2026-05-01",
+                "description": "CAFE MOCHA",
+                "amount": 1200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "C2",
+                "transaction_date": "2026-05-02",
+                "description": "cafe mocha",
+                "amount": 1200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+    res = detect_anomalies(df)
+    dup_ids = {
+        a["transaction_id"]
+        for a in res["anomalies"]
+        if "duplicate_charge" in a["rules_triggered"]
+    }
+    assert dup_ids == {"C1", "C2"}
+
+
+def test_legitimate_repeated_purchases_not_flagged_as_duplicates():
+    """Repeated purchases with different dates (>2 days), amounts, or merchants are not duplicates."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "L1",
+                "transaction_date": "2026-05-01",
+                "description": "Java Lounge",
+                "amount": 1200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            # Same merchant & date, different amount
+            {
+                "transaction_id": "L2",
+                "transaction_date": "2026-05-01",
+                "description": "Java Lounge",
+                "amount": 1850.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            # Same merchant & amount, > 2 days later
+            {
+                "transaction_id": "L3",
+                "transaction_date": "2026-05-08",
+                "description": "Java Lounge",
+                "amount": 1200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            # Same date & amount, different merchant
+            {
+                "transaction_id": "L4",
+                "transaction_date": "2026-05-01",
+                "description": "Barista Coffee",
+                "amount": 1200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+    res = detect_anomalies(df)
+    assert res["summary_by_type"]["duplicate_charge"] == 0
+
+
+def test_missing_optional_columns_description_and_transaction_id():
+    """DataFrames omitting description and transaction_id run safely without KeyError."""
+    rows = [
+        {
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "amount": 1000.0 + (i * 10),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(6)
+    ]
+    rows.append(
+        {
+            "transaction_date": "2026-05-20",
+            "amount": 45000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    assert res["total_anomalies"] == 1
+    assert "statistical_outlier" in res["anomalies"][0]["rules_triggered"]
+    assert res["summary_by_type"]["duplicate_charge"] == 0
+
+
+def test_anomaly_detection_empty_transaction_data():
+    """Empty transaction data returns clean structure with history_status='insufficient_history'."""
+    res = detect_anomalies(pd.DataFrame())
+    assert res["anomalies"] == []
+    assert res["total_anomalies"] == 0
+    assert res["history_status"] == "insufficient_history"
+    assert res["insufficient_history_categories"] == []
+
+
+def test_anomaly_detection_excludes_transfers_and_unknown_types():
+    """Both transfer and unknown transaction types are excluded from expense anomaly detection."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "T1",
+                "transaction_date": "2026-05-01",
+                "description": "Pot Transfer",
+                "amount": 500000.0,
+                "currency": "LKR",
+                "transaction_type": "transfer",
+                "category": "Transfer",
+            },
+            {
+                "transaction_id": "U1",
+                "transaction_date": "2026-05-01",
+                "description": "Mystery Entry",
+                "amount": 500000.0,
+                "currency": "LKR",
+                "transaction_type": "unknown",
+                "category": "Other",
+            },
+            {
+                "transaction_id": "U2",
+                "transaction_date": "2026-05-02",
+                "description": "Mystery Entry",
+                "amount": 500000.0,
+                "currency": "LKR",
+                "transaction_type": "unknown",
+                "category": "Other",
+            },
+        ]
+    )
+    res = detect_anomalies(df)
+    assert res["total_anomalies"] == 0
+    assert res["anomalies"] == []
+
+
+# ==============================================================================
+# Issue 2 Fixes: Cold-Start New-Merchant Alert Prevention
+# ==============================================================================
+
+def test_first_transaction_and_day_one_arpico_not_flagged_as_new_merchant(mock_df: pd.DataFrame):
+    """Initial dataset transactions must not trigger cold-start new_merchant_large_spend alerts."""
+    res = detect_anomalies(mock_df)
+    arpico = [a for a in res["anomalies"] if "Arpico Supercentre" in a["description"]]
+    assert arpico == []
+
+    # Controlled dataset where the very first transaction is higher than the rest
+    rows = [
+        {
+            "transaction_id": "N0",
+            "transaction_date": "2026-05-01",
+            "description": "Opening Large Purchase",
+            "amount": 12000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+    ] + [
+        {
+            "transaction_id": f"N{i}",
+            "transaction_date": f"2026-05-{i+2:02d}",
+            "description": f"Daily Meal {i}",
+            "amount": 1000.0 + (i * 20),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(6)
+    ]
+    controlled = detect_anomalies(pd.DataFrame(rows))
+    first_alerts = [a for a in controlled["anomalies"] if a["transaction_id"] == "N0"]
+    assert all("new_merchant_large_spend" not in a["rules_triggered"] for a in first_alerts)
+
+
+def test_first_time_merchant_after_sufficient_history_triggers_when_high():
+    """After sufficient historical transactions, a genuinely large spend at a new merchant triggers."""
+    rows = [
+        {
+            "transaction_id": f"H-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": f"Regular Store {i % 2}",
+            "amount": 2000.0 + (i * 50),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+        for i in range(8)
+    ]
+    rows.append(
+        {
+            "transaction_id": "H-NEW",
+            "transaction_date": "2026-05-20",
+            "description": "Brand New Luxury Boutique",
+            "amount": 15000.0,  # > 2.5x baseline mean (~2,175)
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    flagged = [a for a in res["anomalies"] if a["transaction_id"] == "H-NEW"]
+    assert len(flagged) == 1
+    assert "new_merchant_large_spend" in flagged[0]["rules_triggered"]
+    assert "fraud" not in flagged[0]["reason"].lower()
+    assert "unusual transaction" in flagged[0]["reason"].lower()
+
+
+def test_normal_purchase_from_new_merchant_does_not_trigger_alert():
+    """A normal-sized spend at a brand new merchant after warm-up is not flagged."""
+    rows = [
+        {
+            "transaction_id": f"NM-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": "Regular Grocer",
+            "amount": 3000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(7)
+    ]
+    rows.append(
+        {
+            "transaction_id": "NM-OK",
+            "transaction_date": "2026-05-20",
+            "description": "New Neighborhood Bakery",
+            "amount": 3200.0,  # Normal amount (~1.07x)
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    assert not any(a["transaction_id"] == "NM-OK" for a in res["anomalies"])
+
+
+def test_established_merchant_not_repeatedly_flagged_as_new():
+    """Once a merchant has appeared before, later large purchases are not tagged as new_merchant_large_spend."""
+    rows = [
+        {
+            "transaction_id": f"EM-{i}",
+            "transaction_date": f"2026-05-{i+1:02d}",
+            "description": "Established Electronics",
+            "amount": 2500.0 + (i * 20),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+        for i in range(7)
+    ]
+    rows.append(
+        {
+            "transaction_id": "EM-BIG",
+            "transaction_date": "2026-05-25",
+            "description": "  established   electronics ",
+            "amount": 50000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Shopping",
+        }
+    )
+    res = detect_anomalies(pd.DataFrame(rows))
+    big = [a for a in res["anomalies"] if a["transaction_id"] == "EM-BIG"]
+    assert len(big) == 1
+    assert "statistical_outlier" in big[0]["rules_triggered"]
+    assert "new_merchant_large_spend" not in big[0]["rules_triggered"]
+
+
+def test_unsorted_transaction_data_handled_chronologically():
+    """Unsorted input rows yield identical chronological new-merchant behavior."""
+    rows = [
+        {
+            "transaction_id": "US-0",
+            "transaction_date": "2026-05-01",
+            "description": "Day One Market",
+            "amount": 10000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+    ] + [
+        {
+            "transaction_id": f"US-{i}",
+            "transaction_date": f"2026-05-{i+2:02d}",
+            "description": "Daily Cafe",
+            "amount": 1000.0 + (i * 10),
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+        for i in range(8)
+    ] + [
+        {
+            "transaction_id": "US-LATE",
+            "transaction_date": "2026-05-25",
+            "description": "New Gourmet Store",
+            "amount": 20000.0,
+            "currency": "LKR",
+            "transaction_type": "expense",
+            "category": "Food",
+        }
+    ]
+
+    sorted_res = detect_anomalies(pd.DataFrame(rows))
+    reversed_res = detect_anomalies(pd.DataFrame(list(reversed(rows))))
+
+    assert [a["transaction_id"] for a in sorted_res["anomalies"]] == [
+        a["transaction_id"] for a in reversed_res["anomalies"]
+    ]
+    assert not any(
+        a["transaction_id"] == "US-0" and "new_merchant_large_spend" in a["rules_triggered"]
+        for a in reversed_res["anomalies"]
+    )
+    late = next(a for a in reversed_res["anomalies"] if a["transaction_id"] == "US-LATE")
+    assert "new_merchant_large_spend" in late["rules_triggered"]
+
+
+# ==============================================================================
+# Explainability & Severity Classification Tests
+# ==============================================================================
+
+def test_anomaly_explanations_details_and_severity(mock_df: pd.DataFrame):
+    """Each anomaly includes severity, structured explanation_details, and never says fraud."""
+    res = detect_anomalies(mock_df)
+    assert "Detected" in res["explanation"]
+    assert "fraud" not in res["explanation"].lower()
+
+    flight = next(a for a in res["anomalies"] if "SriLankan Airlines" in a["description"])
+    assert flight["severity"] == "high"
+    assert len(flight["explanation_details"]) == len(flight["rules_triggered"])
+    for detail in flight["explanation_details"]:
+        assert detail["rule"] in flight["rules_triggered"]
+        assert detail["transaction_amount"] == 485000.0
+        assert detail["baseline_value"] > 0
+        assert detail["threshold"]
+        assert "fraud" not in detail["why_flagged"].lower()
+
+    # Single duplicate rule -> medium severity
+    dup = next(
+        a
+        for a in res["anomalies"]
+        if "Ministry of Crab" in a["description"] and a["rules_triggered"] == ["duplicate_charge"]
+    )
+    assert dup["severity"] == "medium"
+    assert dup["explanation_details"][0]["rule"] == "duplicate_charge"
+
+    # Single new_merchant_large_spend at ~2.67x (z < 3.0, below IQR fence) -> low severity
+    low_df = pd.DataFrame(
+        [
+            {
+                "transaction_id": f"L-{i}",
+                "transaction_date": f"2026-05-{i+1:02d}",
+                "description": "Regular Shop",
+                "amount": amt,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Shopping",
+            }
+            for i, amt in enumerate([400.0, 2600.0, 600.0, 2400.0, 800.0, 2200.0])
+        ]
+        + [
+            {
+                "transaction_id": "L-NEW",
+                "transaction_date": "2026-05-20",
+                "description": "New Boutique",
+                "amount": 4000.0,  # 2.67x mean (1,500), z = 2.78 < 3.0 -> only new_merchant_large_spend
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Shopping",
+            }
+        ]
+    )
+    low_res = detect_anomalies(low_df)
+    low_alert = next(a for a in low_res["anomalies"] if a["transaction_id"] == "L-NEW")
+    assert low_alert["rules_triggered"] == ["new_merchant_large_spend"]
+    assert low_alert["severity"] == "low"
+
+
+

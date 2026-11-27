@@ -428,3 +428,438 @@ def test_filters_by_month_and_dates(mock_df: pd.DataFrame):
     )
     assert range_summary["total_income"] == june_summary["total_income"]
     assert range_summary["total_expenses"] == june_summary["total_expenses"]
+
+
+# ==============================================================================
+# Phase 1 Verification Fixes Tests
+# ==============================================================================
+
+def test_monthly_summary_excludes_transfer_and_unknown_months_and_counts():
+    """Monthly summary must exclude transfer/unknown rows from both totals and counts."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "M1",
+                "transaction_date": "2026-05-01",
+                "description": "Salary",
+                "amount": 50000.0,
+                "currency": "LKR",
+                "transaction_type": "income",
+                "category": "Salary",
+            },
+            {
+                "transaction_id": "M2",
+                "transaction_date": "2026-05-05",
+                "description": "Groceries",
+                "amount": 10000.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "M3",
+                "transaction_date": "2026-05-10",
+                "description": "Internal Transfer",
+                "amount": 20000.0,
+                "currency": "LKR",
+                "transaction_type": "transfer",
+                "category": "Transfer",
+            },
+            {
+                "transaction_id": "M4",
+                "transaction_date": "2026-05-11",
+                "description": "Unclassified Row",
+                "amount": 500.0,
+                "currency": "LKR",
+                "transaction_type": "unknown",
+                "category": "Other",
+            },
+            # June only has transfer and unknown -> must not appear in monthly summary
+            {
+                "transaction_id": "M5",
+                "transaction_date": "2026-06-01",
+                "description": "June Transfer",
+                "amount": 15000.0,
+                "currency": "LKR",
+                "transaction_type": "transfer",
+                "category": "Transfer",
+            },
+            {
+                "transaction_id": "M6",
+                "transaction_date": "2026-06-02",
+                "description": "June Unknown",
+                "amount": 750.0,
+                "currency": "LKR",
+                "transaction_type": "unknown",
+                "category": "Other",
+            },
+        ]
+    )
+
+    monthly = compute_monthly_summary(df)
+    assert len(monthly) == 1
+    assert monthly[0]["month"] == "2026-05"
+    assert monthly[0]["income"] == 50000.0
+    assert monthly[0]["expenses"] == 10000.0
+    assert monthly[0]["net"] == 40000.0
+    assert monthly[0]["transaction_count"] == 2
+
+
+def test_financial_summary_total_transaction_count_consistency():
+    """total_transaction_count must equal income_transaction_count + expense_transaction_count."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "T1",
+                "transaction_date": "2026-05-01",
+                "description": "Salary",
+                "amount": 1000.0,
+                "currency": "LKR",
+                "transaction_type": "income",
+                "category": "Salary",
+            },
+            {
+                "transaction_id": "T2",
+                "transaction_date": "2026-05-02",
+                "description": "Food",
+                "amount": 300.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "T3",
+                "transaction_date": "2026-05-03",
+                "description": "Transfer",
+                "amount": 500.0,
+                "currency": "LKR",
+                "transaction_type": "transfer",
+                "category": "Transfer",
+            },
+            {
+                "transaction_id": "T4",
+                "transaction_date": "2026-05-04",
+                "description": "Unknown",
+                "amount": 100.0,
+                "currency": "LKR",
+                "transaction_type": "unknown",
+                "category": "Other",
+            },
+        ]
+    )
+
+    summary = compute_financial_summary(df)
+    assert summary["income_transaction_count"] == 1
+    assert summary["expense_transaction_count"] == 1
+    assert summary["total_transaction_count"] == 2
+
+
+def test_prepare_transactions_mixed_valid_date_formats():
+    """Mixed valid date formats should all parse to ISO YYYY-MM-DD without dropping valid rows."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "D1",
+                "transaction_date": "2026-05-01",
+                "description": "ISO Date",
+                "amount": 100.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "D2",
+                "transaction_date": "15/05/2026",
+                "description": "Slash Date",
+                "amount": 200.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "D3",
+                "transaction_date": "03 Nov 2026",
+                "description": "Text Month Date",
+                "amount": 300.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "D4",
+                "transaction_date": "not-a-date",
+                "description": "Bad Date",
+                "amount": 400.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+
+    clean_df, _ = prepare_transactions(df)
+    assert len(clean_df) == 3
+    assert list(clean_df["transaction_date"]) == ["2026-05-01", "2026-05-15", "2026-11-03"]
+
+
+def test_prepare_transactions_optional_columns_defaults():
+    """Missing description, transaction_id, and source_dataset get safe defaults."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_date": "2026-05-01",
+                "amount": 1500.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_date": "2026-05-02",
+                "amount": 2500.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+
+    clean_df, _ = prepare_transactions(df)
+    assert list(clean_df["transaction_id"]) == ["TXN-1", "TXN-2"]
+    assert list(clean_df["description"]) == ["Unknown", "Unknown"]
+    assert list(clean_df["source_dataset"]) == ["unknown", "unknown"]
+
+    summary = compute_financial_summary(df)
+    assert summary["total_expenses"] == 4000.0
+
+
+def test_currency_selection_does_not_relabel_or_mix_non_lkr():
+    """USD/EUR or missing-currency data must not be silently labeled LKR or mixed."""
+    usd_only = pd.DataFrame(
+        [
+            {
+                "transaction_id": "U1",
+                "transaction_date": "2026-05-01",
+                "description": "USD Salary",
+                "amount": 2000.0,
+                "currency": "USD",
+                "transaction_type": "income",
+                "category": "Salary",
+            }
+        ]
+    )
+    usd_summary = compute_financial_summary(usd_only)
+    assert usd_summary["currency"] == "USD"
+    assert usd_summary["total_income"] == 2000.0
+
+    no_curr_col = pd.DataFrame(
+        [
+            {
+                "transaction_id": "N1",
+                "transaction_date": "2026-05-01",
+                "description": "No Currency Col",
+                "amount": 500.0,
+                "transaction_type": "expense",
+                "category": "Food",
+            }
+        ]
+    )
+    unknown_summary = compute_financial_summary(no_curr_col)
+    assert unknown_summary["currency"] == "UNKNOWN"
+    assert unknown_summary["total_expenses"] == 500.0
+
+    mixed_non_lkr = pd.DataFrame(
+        [
+            {
+                "transaction_id": "M1",
+                "transaction_date": "2026-05-01",
+                "description": "USD Income",
+                "amount": 1000.0,
+                "currency": "USD",
+                "transaction_type": "income",
+                "category": "Salary",
+            },
+            {
+                "transaction_id": "M2",
+                "transaction_date": "2026-05-02",
+                "description": "USD Expense",
+                "amount": 250.0,
+                "currency": "USD",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+            {
+                "transaction_id": "M3",
+                "transaction_date": "2026-05-03",
+                "description": "EUR Expense",
+                "amount": 400.0,
+                "currency": "EUR",
+                "transaction_type": "expense",
+                "category": "Shopping",
+            },
+        ]
+    )
+    # Without currency filter, selects dominant known currency (USD) and never combines EUR
+    dominant_summary = compute_financial_summary(mixed_non_lkr)
+    assert dominant_summary["currency"] == "USD"
+    assert dominant_summary["total_income"] == 1000.0
+    assert dominant_summary["total_expenses"] == 250.0
+
+    # With explicit EUR filter, selects EUR cleanly
+    eur_summary = compute_financial_summary(mixed_non_lkr, currency="EUR")
+    assert eur_summary["currency"] == "EUR"
+    assert eur_summary["total_income"] == 0.0
+    assert eur_summary["total_expenses"] == 400.0
+
+
+def test_refund_and_reversal_handling():
+    """Refunds/reversals offset expenses instead of inflating ordinary income."""
+    df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "R1",
+                "transaction_date": "2026-05-01",
+                "description": "Monthly Salary",
+                "amount": 10000.0,
+                "currency": "LKR",
+                "transaction_type": "income",
+                "category": "Salary",
+            },
+            {
+                "transaction_id": "R2",
+                "transaction_date": "2026-05-02",
+                "description": "Shoe Store Purchase",
+                "amount": 2000.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Shopping",
+            },
+            {
+                "transaction_id": "R3",
+                "transaction_date": "2026-05-03",
+                "description": "Shoe Store Refund",
+                "amount": 500.0,
+                "currency": "LKR",
+                "transaction_type": "income",
+                "category": "Shopping",
+            },
+            {
+                "transaction_id": "R4",
+                "transaction_date": "2026-05-04",
+                "description": "Card Charge Reversal",
+                "amount": 500.0,
+                "currency": "LKR",
+                "transaction_type": "reversal",
+                "category": "Shopping",
+            },
+        ]
+    )
+
+    summary = compute_financial_summary(df)
+    assert summary["total_income"] == 10000.0
+    assert summary["total_expenses"] == 1000.0
+    assert summary["net_savings"] == 9000.0
+    assert summary["savings_rate"] == 0.9
+    assert summary["income_transaction_count"] == 1
+    assert summary["expense_transaction_count"] == 1
+    assert summary["total_transaction_count"] == 2
+
+    monthly = compute_monthly_summary(df)
+    assert len(monthly) == 1
+    assert monthly[0]["income"] == 10000.0
+    assert monthly[0]["expenses"] == 1000.0
+    assert monthly[0]["net"] == 9000.0
+    assert monthly[0]["transaction_count"] == 2
+
+    categories = compute_category_spending(df)
+    assert len(categories) == 1
+    assert categories[0]["category"] == "Shopping"
+    assert categories[0]["total_amount"] == 1000.0
+    assert categories[0]["percentage_share"] == 100.0
+
+    # Excess refund clamps expenses safely at 0.0 without negative expenses
+    excess_refund_df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "E1",
+                "transaction_date": "2026-05-01",
+                "description": "Item Purchase",
+                "amount": 500.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Shopping",
+            },
+            {
+                "transaction_id": "E2",
+                "transaction_date": "2026-05-02",
+                "description": "Full Refund",
+                "amount": 800.0,
+                "currency": "LKR",
+                "transaction_type": "refund",
+                "category": "Shopping",
+            },
+        ]
+    )
+    excess_summary = compute_financial_summary(excess_refund_df)
+    assert excess_summary["total_income"] == 0.0
+    assert excess_summary["total_expenses"] == 0.0
+    assert compute_category_spending(excess_refund_df) == []
+
+
+# ==============================================================================
+# Explainability Layer Tests
+# ==============================================================================
+
+def test_analytics_explanations_multi_month_grounded_values(mock_df: pd.DataFrame):
+    """Analytics explanations cite actual month-over-month values and top category drivers."""
+    res = calculate_analytics(mock_df)
+    exp = res["explanations"]
+
+    assert exp["history_status"] == "sufficient"
+    assert "2026-09" in exp["monthly_spending_change"]
+    assert "2026-10" in exp["monthly_spending_change"]
+    assert "Shopping" in exp["monthly_spending_change"]
+    assert "Transport" in exp["highest_spending_categories"]
+    assert "33.80%" in exp["highest_spending_categories"]
+    assert "1,650,000.00" in exp["income_vs_expense"]
+    assert "2,001,039.19" in exp["income_vs_expense"]
+    assert len(exp["top_category_drivers"]) >= 1
+    assert exp["top_category_drivers"][0]["category"] == "Shopping"
+    assert len(exp["spending_patterns"]) >= 2
+
+
+def test_analytics_explanations_insufficient_history_and_empty():
+    """Single-month and empty datasets report insufficient/no history without inventing trends."""
+    empty_res = calculate_analytics(pd.DataFrame())
+    assert empty_res["explanations"]["history_status"] == "no_data"
+    assert "no valid income or expense" in empty_res["explanations"]["summary"].lower()
+
+    single_df = pd.DataFrame(
+        [
+            {
+                "transaction_id": "S1",
+                "transaction_date": "2026-06-01",
+                "description": "Salary",
+                "amount": 150000.0,
+                "currency": "LKR",
+                "transaction_type": "income",
+                "category": "Salary",
+            },
+            {
+                "transaction_id": "S2",
+                "transaction_date": "2026-06-05",
+                "description": "Groceries",
+                "amount": 40000.0,
+                "currency": "LKR",
+                "transaction_type": "expense",
+                "category": "Food",
+            },
+        ]
+    )
+    single_res = calculate_analytics(single_df)
+    exp = single_res["explanations"]
+    assert exp["history_status"] == "insufficient_history"
+    assert "1 month (2026-06)" in exp["monthly_spending_change"]
+    assert "150,000.00" in exp["income_vs_expense"]
+    assert exp["top_category_drivers"] == []
+
+
